@@ -1,6 +1,7 @@
-- :class:`cluster.Birch` now computes subcluster radii from a numerically
-  stable centered second moment (a parallel-axis / Chan update). The previous
-  ``sum ||x_i||^2 / n - ||centroid||^2`` form catastrophically cancelled for
-  data far from the origin: the squared radius turned negative, was clamped to
-  ``0``, and ``threshold`` no longer bounded the leaf subclusters.
+- :class:`cluster.Birch` now builds the same CF-tree for translated data. The
+  subcluster radius is computed from a centered second moment (the Chan et al.
+  parallel update) and the distances to the subcluster centroids from the
+  coordinate differences. The previous expanded forms cancelled catastrophically
+  far from the origin: radii collapsed to ``0`` and the closest subcluster was
+  picked from rounding noise.
   By :user:`Ilia Gradina <ilgrad>`.

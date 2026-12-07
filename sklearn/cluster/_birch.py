@@ -7,6 +7,7 @@ from numbers import Integral, Real
 
 import numpy as np
 from scipy import sparse
+from scipy.spatial.distance import cdist
 
 from sklearn._config import config_context
 from sklearn.base import (
@@ -82,9 +83,9 @@ def _split_node(node, threshold, branching_factor):
         if node.next_leaf_ is not None:
             node.next_leaf_.prev_leaf_ = new_node2
 
-    dist = euclidean_distances(
-        node.centroids_, Y_norm_squared=node.squared_norm_, squared=True
-    )
+    # Squared distances from the coordinate differences: the expansion
+    # ||a||^2 - 2 <a, b> + ||b||^2 cancels catastrophically far from the origin.
+    dist = cdist(node.centroids_, node.centroids_, "sqeuclidean")
     n_clusters = dist.shape[0]
 
     farthest_idx = np.unravel_index(dist.argmax(), (n_clusters, n_clusters))
@@ -143,14 +144,8 @@ class _CFNode:
         Manipulate ``init_centroids_`` throughout rather than centroids_ since
         the centroids are just a view of the ``init_centroids_`` .
 
-    init_sq_norm_ : ndarray of shape (branching_factor + 1,)
-        manipulate init_sq_norm_ throughout. similar to ``init_centroids_``.
-
     centroids_ : ndarray of shape (branching_factor + 1, n_features)
         View of ``init_centroids_``.
-
-    squared_norm_ : ndarray of shape (branching_factor + 1,)
-        View of ``init_sq_norm_``.
 
     """
 
@@ -160,12 +155,9 @@ class _CFNode:
         self.is_leaf = is_leaf
         self.n_features = n_features
 
-        # The list of subclusters, centroids and squared norms
-        # to manipulate throughout.
+        # The list of subclusters and centroids to manipulate throughout.
         self.subclusters_ = []
         self.init_centroids_ = np.zeros((branching_factor + 1, n_features), dtype=dtype)
-        self.init_sq_norm_ = np.zeros((branching_factor + 1), dtype)
-        self.squared_norm_ = []
         self.prev_leaf_ = None
         self.next_leaf_ = None
 
@@ -173,13 +165,10 @@ class _CFNode:
         n_samples = len(self.subclusters_)
         self.subclusters_.append(subcluster)
         self.init_centroids_[n_samples] = subcluster.centroid_
-        self.init_sq_norm_[n_samples] = subcluster.sq_norm_
 
-        # Keep centroids and squared norm as views. In this way
-        # if we change init_centroids and init_sq_norm_, it is
-        # sufficient,
+        # Keep centroids as a view. In this way if we change init_centroids,
+        # it is sufficient.
         self.centroids_ = self.init_centroids_[: n_samples + 1, :]
-        self.squared_norm_ = self.init_sq_norm_[: n_samples + 1]
 
     def update_split_subclusters(self, subcluster, new_subcluster1, new_subcluster2):
         """Remove a subcluster from a node and update it with the
@@ -188,7 +177,6 @@ class _CFNode:
         ind = self.subclusters_.index(subcluster)
         self.subclusters_[ind] = new_subcluster1
         self.init_centroids_[ind] = new_subcluster1.centroid_
-        self.init_sq_norm_[ind] = new_subcluster1.sq_norm_
         self.append_subcluster(new_subcluster2)
 
     def insert_cf_subcluster(self, subcluster):
@@ -201,9 +189,10 @@ class _CFNode:
         branching_factor = self.branching_factor
         # We need to find the closest subcluster among all the
         # subclusters so that we can insert our new subcluster.
-        dist_matrix = np.dot(self.centroids_, subcluster.centroid_)
-        dist_matrix *= -2.0
-        dist_matrix += self.squared_norm_
+        # Squared distances from the coordinate differences: the expansion
+        # ||c||^2 - 2 <c, x> cancels catastrophically far from the origin.
+        diff = self.centroids_ - subcluster.centroid_
+        dist_matrix = np.einsum("ij,ij->i", diff, diff)
         closest_index = np.argmin(dist_matrix)
         closest_subcluster = self.subclusters_[closest_index]
 
@@ -218,9 +207,6 @@ class _CFNode:
                 self.init_centroids_[closest_index] = self.subclusters_[
                     closest_index
                 ].centroid_
-                self.init_sq_norm_[closest_index] = self.subclusters_[
-                    closest_index
-                ].sq_norm_
                 return False
 
             # things not too good. we need to redistribute the subclusters in
@@ -245,7 +231,6 @@ class _CFNode:
             merged = closest_subcluster.merge_subcluster(subcluster, self.threshold)
             if merged:
                 self.init_centroids_[closest_index] = closest_subcluster.centroid_
-                self.init_sq_norm_[closest_index] = closest_subcluster.sq_norm_
                 return False
 
             # not close to any other subclusters, and we still
@@ -294,10 +279,6 @@ class _CFSubcluster:
     child_ : _CFNode
         Child Node of the subcluster. Once a given _CFNode is set as the child
         of the _CFNode, it is set to ``self.child_``.
-
-    sq_norm_ : ndarray of shape (branching_factor + 1,)
-        Squared norm of the subcluster. Used to prevent recomputing when
-        pairwise minimum distances are computed.
     """
 
     def __init__(self, *, linear_sum=None):
@@ -308,10 +289,7 @@ class _CFSubcluster:
         else:
             self.n_samples_ = 1
             self.centroid_ = self.linear_sum_ = linear_sum
-            # ``sq_norm_`` is ||centroid||^2 (used for pairwise-distance
-            # shortcuts); ``squared_sum_`` is the centered second moment, which
-            # is 0 for a single point.
-            self.sq_norm_ = np.dot(self.linear_sum_, self.linear_sum_)
+            # The centered second moment of a single point is 0.
             self.squared_sum_ = 0.0
         self.child_ = None
 
@@ -335,7 +313,6 @@ class _CFSubcluster:
         self.n_samples_ = new_n
         self.linear_sum_ = self.linear_sum_ + subcluster.linear_sum_
         self.centroid_ = self.linear_sum_ / self.n_samples_
-        self.sq_norm_ = np.dot(self.centroid_, self.centroid_)
 
     def merge_subcluster(self, nominee_cluster, threshold):
         """Check if a cluster is worthy enough to be merged. If
@@ -345,7 +322,6 @@ class _CFSubcluster:
         new_n = n_a + n_b
         new_ls = self.linear_sum_ + nominee_cluster.linear_sum_
         new_centroid = (1 / new_n) * new_ls
-        new_sq_norm = np.dot(new_centroid, new_centroid)
 
         # ``squared_sum_`` is the centered second moment ``sum_i ||x_i - c||^2``.
         # Combine the two subclusters with the numerically stable parallel-axis
@@ -370,8 +346,7 @@ class _CFSubcluster:
                 self.linear_sum_,
                 self.squared_sum_,
                 self.centroid_,
-                self.sq_norm_,
-            ) = (new_n, new_ls, new_ss, new_centroid, new_sq_norm)
+            ) = (new_n, new_ls, new_ss, new_centroid)
             return True
         return False
 
